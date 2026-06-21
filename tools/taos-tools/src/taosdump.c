@@ -2458,6 +2458,26 @@ static FILE* openDumpInFile(char *fptr) {
     return f;
 }
 
+static bool shouldSkipDumpInFileByDbFilter(const char *entryName) {
+    if (!g_args.databases || NULL == g_args.databasesSeq) {
+        return false;
+    }
+
+    const char *dot = strchr(entryName, '.');
+    if (NULL == dot || dot == entryName) {
+        return false;
+    }
+
+    char dbName[TSDB_DB_NAME_LEN] = {0};
+    int32_t len = (int32_t)(dot - entryName);
+    if (len >= TSDB_DB_NAME_LEN) {
+        len = TSDB_DB_NAME_LEN - 1;
+    }
+    memcpy(dbName, entryName, len);
+
+    return inDatabasesSeq(dbName) != 0;
+}
+
 static uint64_t getFilesNum(const char *dbPath, const char *ext) {
     uint64_t count = 0;
 
@@ -2481,6 +2501,8 @@ static uint64_t getFilesNum(const char *dbPath, const char *ext) {
                         if (0 == strcmp(entryName, "dbs.sql")) {
                             continue;
                         }
+                    } else if (shouldSkipDumpInFileByDbFilter(entryName)) {
+                        continue;
                     }
                     verbosePrint("%s found\n", entryName);
                     count++;
@@ -2615,18 +2637,27 @@ static enAVROTYPE createDumpinList(const char *dbPath,
                             break;
 
                         case enAVRO_NTB:
+                            if (shouldSkipDumpInFileByDbFilter(entryName)) {
+                                continue;
+                            }
                             TOOLS_STRNCPY(g_tsDumpInAvroNtbs[nCount],
                                     entryName,
                                     min(namelen+1, MAX_FILE_NAME_LEN));
                             break;
 
                         case enAVRO_TBTAGS:
+                            if (shouldSkipDumpInFileByDbFilter(entryName)) {
+                                continue;
+                            }
                             TOOLS_STRNCPY(g_tsDumpInAvroTagsTbs[nCount],
                                     entryName,
                                     min(namelen+1, MAX_FILE_NAME_LEN));
                             break;
 
                         case enAVRO_DATA:
+                            if (shouldSkipDumpInFileByDbFilter(entryName)) {
+                                continue;
+                            }
                             TOOLS_STRNCPY(g_tsDumpInAvroFiles[nCount],
                                     entryName,
                                     min(namelen+1, MAX_FILE_NAME_LEN));
@@ -3675,43 +3706,21 @@ static int32_t dumpInAvroTagDouble(FieldStruct *field, avro_value_t *value,
 }
 
 static int32_t appendValues(char *buf, char* val) {
-    int32_t val_len = (int32_t)strlen(val);
-    int32_t n1      = 0; // '
-    int32_t n2      = 0; // ""
-    int32_t i;
+    int32_t pos = 0;
 
-    // check 
-    for (i = 0; i < val_len; i++) {
-        if(val[i] == '\'') {
-            n1 ++;
-        } else if(val[i] == '\"') {
-            n2 ++;
+    buf[pos++] = '\'';
+    for (int32_t i = 0; val[i] != '\0'; i++) {
+        if (val[i] == '\'') {
+            buf[pos++] = '\'';
+            buf[pos++] = '\'';
+        } else {
+            buf[pos++] = val[i];
         }
     }
+    buf[pos++] = '\'';
+    buf[pos++] = ',';
+    buf[pos] = '\0';
 
-    if (n1 == 0) {
-        // no single quotation mark
-        return sprintf(buf, "\'%s\',", val);
-    } else if (n2 == 0) {
-        // no double quotation mark
-        return sprintf(buf, "\"%s\",", val);
-    }
-       
-    // n1 > 0 && n2 > 0
-    int pos = 0;
-    buf[0] = '\"';
-    pos ++;
-    for (i = 0; i < val_len; i++) {
-        buf[pos] = val[i];
-        if(val[i] == '\'') {
-            buf[++pos] = '\'';
-        } else if(buf[i] == '\"') {
-            buf[++pos] = '\"';
-        }
-    }
-    buf[pos] = '\"';
-    pos ++;
-    
     return pos;
 }
 
@@ -4236,7 +4245,7 @@ static int64_t dumpInAvroTbTagsImpl(
                     // from server get tableDes
                     if (mallocDes) {
                         // only old data format can get des from server
-                        if(getTableDes(*taos_v, namespace, stbName, mallocDes, false) < 0) {
+                        if(getTableDes(*taos_v, namespace, stbName, mallocDes, true) < 0) {
                             if (mallocDes) {
                                 freeTbDes(mallocDes, true);
                             }
@@ -5745,6 +5754,13 @@ static int64_t dumpInOneAvroFile(
 
     // get db name
     const char *namespace = avro_schema_namespace((const avro_schema_t)schema);
+    if (g_args.databases && inDatabasesSeq(namespace) != 0) {
+        infoPrint("skip database %s by -D filter\n", namespace);
+        freeRecordSchema(recordSchema);
+        avro_schema_decref(schema);
+        avro_file_reader_close(reader);
+        return 0;
+    }
     if(g_args.renameHead) {
         char* newDbName = findNewName((char *)namespace);
         if(newDbName) {
